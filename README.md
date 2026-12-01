@@ -29,6 +29,7 @@
 | doc-sync.md | 文档演进（PRD/ARCHITECTURE/ADR）、防漂移、注释语言 |
 | implementation-discipline.md | 复用优先实现纪律 |
 | no-reflection-java-kotlin.md | Java/Kotlin 禁反射规则 |
+| open-code-review.md | OCR 门禁——每 PR 合并前必经 delegate 审查（High/Critical 清零） |
 
 ## 四端安装
 
