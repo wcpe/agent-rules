@@ -150,6 +150,26 @@ function checkPathspec(file, cwd) {
   return match ? { match, file: relative } : null
 }
 
+function stripShellRedirections(tokens) {
+  const exact = /^(?:\d+)?(?:>>?|<<?|&>>?|>&|<&)$/
+  const attached = /^(?:\d+)?(?:>>?|<<?|&>>?|>&|<&).+$/
+  const out = []
+  let skipNext = false
+  for (const token of tokens) {
+    if (skipNext) {
+      skipNext = false
+      continue
+    }
+    if (exact.test(token)) {
+      skipNext = true
+      continue
+    }
+    if (attached.test(token)) continue
+    out.push(token)
+  }
+  return out
+}
+
 function scanWorkingTree(cwd, pathspecs) {
   const args = ['status', '--porcelain=v1', '-z', '--untracked-files=all']
   if (pathspecs.length) args.push('--', ...pathspecs)
@@ -208,7 +228,7 @@ readStdin(function (input) {
       const am = trimmed.match(addRe)
       if (am) {
         const addDir = am[1] ? path.resolve(base, unquote(am[1])) : base
-        const tokens = (am[2].match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unquote).filter(Boolean)
+        const tokens = stripShellRedirections((am[2].match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unquote).filter(Boolean))
         const pathspecs = []
         const scanSpecs = new Set()
         let scanAll = false

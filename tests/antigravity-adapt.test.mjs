@@ -136,8 +136,9 @@ test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单',
     const bulkDir = makeRepo('ar-devin-bulk-');
     writeFileSync(path.join(bulkDir, 'PLAN.md'), '# plan\n');
     for (const flag of ['-A', '--all']) {
+      const redirection = flag === '--all' ? ' 2>&1' : '';
       const blocked = runHook(
-        devinInput(`git add ${flag} && git commit -m "docs: x"`, bulkDir),
+        devinInput(`git add ${flag}${redirection} && git commit -m "docs: x"`, bulkDir),
         { host: 'devin' },
       );
       assert.equal(blocked.status, 2, `${flag} 批量暂存必须阻断未入库的 PLAN.md`);
