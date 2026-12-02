@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,31 @@ function runHook(input, { host = 'antigravity', cwd = repoRoot, env = {} } = {})
     encoding: 'utf8',
     env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
   });
+}
+
+function initRepo(prefix) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+function commitFiles(dir, files) {
+  execFileSync('git', ['add', ...files], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-qm', 'test init'], {
+    cwd: dir,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'agent-rules-test',
+      GIT_AUTHOR_EMAIL: 'agent-rules-test@example.invalid',
+      GIT_COMMITTER_NAME: 'agent-rules-test',
+      GIT_COMMITTER_EMAIL: 'agent-rules-test@example.invalid',
+    },
+  });
+}
+
+function devinInput(command, cwd) {
+  return { tool_name: 'exec', tool_input: { command, cwd } };
 }
 
 test('Antigravity 插件清单符合 schema 且与其余三端版本一致', () => {
@@ -96,6 +121,58 @@ test('Antigravity PreToolUse 拦截禁止入库文件时返回 exit 0 + decision
     assert.deepEqual(JSON.parse(allowCommit.stdout), { decision: 'allow' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单', () => {
+  const dirs = [];
+  const makeRepo = (prefix) => {
+    const dir = initRepo(prefix);
+    dirs.push(dir);
+    return dir;
+  };
+
+  try {
+    const bulkDir = makeRepo('ar-devin-bulk-');
+    writeFileSync(path.join(bulkDir, 'PLAN.md'), '# plan\n');
+    for (const flag of ['-A', '--all']) {
+      const blocked = runHook(
+        devinInput(`git add ${flag} && git commit -m "docs: x"`, bulkDir),
+        { host: 'devin' },
+      );
+      assert.equal(blocked.status, 2, `${flag} 批量暂存必须阻断未入库的 PLAN.md`);
+      assert.equal(JSON.parse(blocked.stdout).decision, 'block');
+      assert.match(JSON.parse(blocked.stdout).reason, /PLAN\.md/);
+    }
+
+    const cleanCommit = runHook(devinInput('git commit -m "docs: x"', bulkDir), { host: 'devin' });
+    assert.equal(cleanCommit.status, 0);
+    assert.equal(cleanCommit.stdout, '');
+
+    const deleteDir = makeRepo('ar-devin-delete-');
+    writeFileSync(path.join(deleteDir, 'PLAN.md'), '# plan\n');
+    commitFiles(deleteDir, ['PLAN.md']);
+    execFileSync('git', ['rm', '-q', 'PLAN.md'], { cwd: deleteDir, stdio: 'ignore' });
+    const allowDeletion = runHook(devinInput('git commit -m "chore: 移除误入库计划文档"', deleteDir), { host: 'devin' });
+    assert.equal(allowDeletion.status, 0, 'staged 删除 PLAN.md 的清理提交必须放行');
+    assert.equal(allowDeletion.stdout, '');
+
+    const assetDir = makeRepo('ar-devin-asset-');
+    mkdirSync(path.join(assetDir, 'assets'), { recursive: true });
+    mkdirSync(path.join(assetDir, 'evidence'), { recursive: true });
+    writeFileSync(path.join(assetDir, '.agent-rules-allowlist'), 'assets/logo.png\n');
+    writeFileSync(path.join(assetDir, 'assets', 'logo.png'), 'png\n');
+    writeFileSync(path.join(assetDir, 'evidence', 'logo.png'), 'png\n');
+
+    const allowLogo = runHook(devinInput('git add assets/logo.png', assetDir), { host: 'devin' });
+    assert.equal(allowLogo.status, 0, '白名单内的产品 logo 必须放行');
+    assert.equal(allowLogo.stdout, '');
+
+    const blockEvidence = runHook(devinInput('git add evidence/logo.png', assetDir), { host: 'devin' });
+    assert.equal(blockEvidence.status, 2, '同类型验收截图仍必须阻断');
+    assert.equal(JSON.parse(blockEvidence.stdout).decision, 'block');
+  } finally {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }
 });
 

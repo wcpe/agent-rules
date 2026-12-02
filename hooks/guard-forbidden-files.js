@@ -3,7 +3,8 @@
 // 提交门（PreToolUse）：git add / git commit 时扫描文件名，命中禁止入库模式即硬阻断。
 // 通用生效（不限项目类型）。提取不到文件列表则放行，绝不误拦。
 // 规则真源：rules/forbidden-in-repo.md
-const { execSync } = require('child_process')
+const { execFileSync } = require('child_process')
+const fs = require('fs')
 const path = require('path')
 
 function readStdin(cb) {
@@ -18,12 +19,142 @@ const PATTERNS = [
   { re: /(^|\/)roadmap\.md$/i, why: '计划文档禁止入库' },
   { re: /(^|\/)(implementation|实施记录|执行报告|分析报告|重构报告|audit[-\w]*)\.md$/i, why: '实施/分析报告禁止入库' },
   { re: /(^|\/)(requirements?|需求)[-\w]*\.md$/i, why: '临时需求文档禁止入库' },
-  { re: /\.(png|jpe?g|gif|webp|mp4|mov|webm|zip|tar|gz|jar)$/i, why: '二进制/验收证据禁止入库（产品资产例外请走白名单路径）' },
+  { re: /\.(png|jpe?g|gif|webp|mp4|mov|webm|zip|tar|gz|jar)$/i, why: '二进制/验收证据禁止入库（产品资产例外请走白名单路径）', binary: true },
   { re: /(^|\/)\.env(\.|$)/i, why: '环境/凭据文件禁止入库' },
   { re: /(id_rsa|id_ed25519|\.pem|\.key|credentials|secret)/i, why: '密钥/凭据禁止入库' }
 ]
 
+const ALLOWLIST_FILE = '.agent-rules-allowlist'
 const unquote = s => String(s || '').replace(/^["']|["']$/g, '')
+const slash = s => String(s || '').replace(/\\/g, '/').replace(/^\.\//, '')
+
+function git(args, cwd) {
+  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 1024 * 1024,
+  })
+}
+
+function repoRootFor(cwd) {
+  try {
+    return git(['rev-parse', '--show-toplevel'], cwd).trim() || cwd
+  } catch (e) {
+    return cwd
+  }
+}
+
+function globToRegExp(glob) {
+  const source = slash(glob).replace(/^\/+/, '')
+  let out = ''
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === '*') {
+      if (source[i + 1] === '*') {
+        while (source[i + 1] === '*') i++
+        if (source[i + 1] === '/') {
+          i++
+          out += '(?:.*/)?'
+        } else {
+          out += '.*'
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else {
+      out += ch.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')
+    }
+  }
+  return new RegExp('^' + out + '$')
+}
+
+function loadAllowlist(root) {
+  try {
+    return fs.readFileSync(path.join(root, ALLOWLIST_FILE), 'utf8')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => line && !line.startsWith('#'))
+      .map(globToRegExp)
+  } catch (e) {
+    return []
+  }
+}
+
+const allowlistCache = new Map()
+function allowlistFor(root) {
+  if (!allowlistCache.has(root)) allowlistCache.set(root, loadAllowlist(root))
+  return allowlistCache.get(root)
+}
+
+function forbiddenMatch(file, allowlist) {
+  const normalized = slash(file).replace(/^\/+/, '')
+  for (const p of PATTERNS) {
+    if (!p.re.test(normalized)) continue
+    if (p.binary && allowlist.some(re => re.test(normalized))) continue
+    return p
+  }
+  return null
+}
+
+function parseStatusZ(out) {
+  const parts = String(out || '').split('\0').filter(Boolean)
+  const files = []
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i]
+    const xy = entry.slice(0, 2)
+    const file = entry.slice(3)
+    if (!file) continue
+    if ('RC'.includes(xy[0])) i++
+    if (xy.includes('D')) continue
+    files.push(file)
+  }
+  return files
+}
+
+function parseNameStatusZ(out) {
+  const parts = String(out || '').split('\0').filter(Boolean)
+  const files = []
+  for (let i = 0; i < parts.length;) {
+    const status = parts[i++]
+    if (!status) continue
+    if (/^[RC]/.test(status)) {
+      i++
+      const destination = parts[i++]
+      if (destination) files.push(destination)
+      continue
+    }
+    const file = parts[i++]
+    if (!status.startsWith('D') && file) files.push(file)
+  }
+  return files
+}
+
+function checkRepoRelativeFiles(files, cwd) {
+  const root = repoRootFor(cwd)
+  const allowlist = allowlistFor(root)
+  for (const file of files) {
+    const match = forbiddenMatch(file, allowlist)
+    if (match) return { match, file }
+  }
+  return null
+}
+
+function checkPathspec(file, cwd) {
+  const root = repoRootFor(cwd)
+  const allowlist = allowlistFor(root)
+  const relative = slash(path.relative(root, path.resolve(cwd, file)))
+  const match = forbiddenMatch(relative, allowlist)
+  return match ? { match, file: relative } : null
+}
+
+function scanWorkingTree(cwd, pathspecs) {
+  const args = ['status', '--porcelain=v1', '-z', '--untracked-files=all']
+  if (pathspecs.length) args.push('--', ...pathspecs)
+  return parseStatusZ(git(args, cwd))
+}
 
 readStdin(function (input) {
   const isAntigravity = process.env.AGENT_HOOK_HOST === 'antigravity' || Boolean(input.toolCall)
@@ -77,30 +208,48 @@ readStdin(function (input) {
       const am = trimmed.match(addRe)
       if (am) {
         const addDir = am[1] ? path.resolve(base, unquote(am[1])) : base
-        const args = (am[2].match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unquote).filter(a => a && !a.startsWith('-'))
-        for (const a of args) {
-          if (a === '.' || a === '-A' || a === '--all') {
-            try {
-              const out = execSync('git -c core.quotepath=false status --porcelain 2>/dev/null', { cwd: addDir, encoding: 'utf8', timeout: 5000 })
-              for (const line of out.split('\n')) {
-                const f = line.slice(3).trim()
-                if (!f) continue
-                for (const p of PATTERNS) if (p.re.test(f)) return block(p.why, f)
-              }
-            } catch (e) { /* 放行 */ }
+        const tokens = (am[2].match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unquote).filter(Boolean)
+        const pathspecs = []
+        const scanSpecs = new Set()
+        let scanAll = false
+        let scanDot = false
+        let endOfOptions = false
+        for (const token of tokens) {
+          if (!endOfOptions && token === '--') {
+            endOfOptions = true
             continue
           }
-          for (const p of PATTERNS) if (p.re.test(a)) return block(p.why, a)
+          if (!endOfOptions && token.startsWith('-')) {
+            if (token === '--all' || (!token.startsWith('--') && token.includes('A'))) scanAll = true
+            continue
+          }
+          pathspecs.push(token)
+          const normalized = slash(token).replace(/\/+$/, '')
+          if (normalized === '.') {
+            scanDot = true
+            continue
+          }
+          const direct = checkPathspec(token, addDir)
+          if (direct) return block(direct.match.why, direct.file)
+          try {
+            if (fs.statSync(path.resolve(addDir, token)).isDirectory()) scanSpecs.add(token)
+          } catch (e) { /* 路径尚不存在或不是目录 */ }
         }
+
+        const scanned = []
+        if (scanAll) scanned.push(...scanWorkingTree(addDir, pathspecs))
+        if (scanDot) scanned.push(...scanWorkingTree(addDir, ['.']))
+        for (const spec of scanSpecs) scanned.push(...scanWorkingTree(addDir, [spec]))
+        const hit = checkRepoRelativeFiles([...new Set(scanned)], addDir)
+        if (hit) return block(hit.match.why, hit.file)
       }
       const cm = trimmed.match(commitRe)
       if (cm) {
         const commitDir = cm[1] ? path.resolve(base, unquote(cm[1])) : base
         try {
-          const out = execSync('git -c core.quotepath=false diff --cached --name-only 2>/dev/null', { cwd: commitDir, encoding: 'utf8', timeout: 5000 })
-          for (const f of out.split('\n').filter(Boolean)) {
-            for (const p of PATTERNS) if (p.re.test(f)) return block(p.why, f)
-          }
+          const out = git(['diff', '--cached', '--name-status', '-z'], commitDir)
+          const hit = checkRepoRelativeFiles(parseNameStatusZ(out), commitDir)
+          if (hit) return block(hit.match.why, hit.file)
         } catch (e) { /* 放行 */ }
       }
     }
