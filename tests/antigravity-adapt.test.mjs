@@ -27,10 +27,14 @@ test('Antigravity 插件清单符合 schema 且与其余三端版本一致', () 
   assert.equal(agy.version, readJson('.codex-plugin', 'plugin.json').version);
   assert.match(agy.author.url, /^https:\/\//);
 
-  const hooks = readJson('hooks.json');
-  assert.ok(hooks['agent-rules-forbidden-files']);
-  assert.equal(hooks['agent-rules-forbidden-files'].PreToolUse[0].matcher, 'run_command');
-  assert.match(hooks['agent-rules-forbidden-files'].PreToolUse[0].hooks[0].command, /--host antigravity/);
+  const devinHooks = readJson('hooks.json');
+  assert.equal(devinHooks.PreToolUse[0].matcher, '^exec$');
+  assert.match(devinHooks.PreToolUse[0].hooks[0].command, /--host devin/);
+
+  const antigravityHooks = readJson('adapters', 'antigravity', 'hooks.json');
+  assert.ok(antigravityHooks['agent-rules-forbidden-files']);
+  assert.equal(antigravityHooks['agent-rules-forbidden-files'].PreToolUse[0].matcher, 'run_command');
+  assert.match(antigravityHooks['agent-rules-forbidden-files'].PreToolUse[0].hooks[0].command, /--host antigravity/);
 });
 
 test('rules/ 下所有规则文件均带合法 YAML frontmatter 且单文件不超过 24KB', () => {

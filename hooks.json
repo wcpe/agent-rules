@@ -1,17 +1,14 @@
 {
-  "agent-rules-forbidden-files": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh ./hooks/run-hook.sh --host antigravity guard-forbidden-files.js",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
+  "PreToolUse": [
+    {
+      "matcher": "^exec$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "r=\"${DEVIN_PLUGIN_ROOT:-${PLUGIN_ROOT:-$CLAUDE_PLUGIN_ROOT}}\"; f=\"$r/hooks/run-hook.sh\"; if [ -n \"$r\" ] && [ -f \"$f\" ]; then sh \"$f\" --host devin guard-forbidden-files.js; fi",
+          "timeout": 10
+        }
+      ]
+    }
+  ]
 }
