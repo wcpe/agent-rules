@@ -200,6 +200,31 @@ test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单',
     const blockQuotedAngle = runHook(devinInput("git add -- '<drafts>/PLAN.md'", angleDir), { host: 'devin' });
     assert.equal(blockQuotedAngle.status, 2, '引用包裹的尖括号路径不得被当作重定向丢弃');
     assert.equal(JSON.parse(blockQuotedAngle.stdout).decision, 'block');
+
+
+    const excludeDir = makeRepo('ar-devin-exclude-');
+    mkdirSync(path.join(excludeDir, 'rules'), { recursive: true });
+    mkdirSync(path.join(excludeDir, 'notes'), { recursive: true });
+    writeFileSync(path.join(excludeDir, 'README.md'), '# ok\n');
+    writeFileSync(path.join(excludeDir, 'rules', 'PLAN.md'), '# excluded plan\n');
+    writeFileSync(path.join(excludeDir, 'notes', 'PLAN.md'), '# unrelated plan\n');
+
+    const allowUnrelated = runHook(devinInput("git add README.md ':(exclude)rules/'", excludeDir), { host: 'devin' });
+    assert.equal(allowUnrelated.status, 0, '组合排除选择不得扫描选择外的无关禁用文件');
+    assert.equal(allowUnrelated.stdout, '');
+
+    const excludeOnlyDir = makeRepo('ar-devin-exclude-only-');
+    mkdirSync(path.join(excludeOnlyDir, 'rules'), { recursive: true });
+    writeFileSync(path.join(excludeOnlyDir, 'README.md'), '# ok\n');
+    writeFileSync(path.join(excludeOnlyDir, 'rules', 'PLAN.md'), '# excluded plan\n');
+
+    const allowExcluded = runHook(devinInput("git add . ':(exclude)rules/'", excludeOnlyDir), { host: 'devin' });
+    assert.equal(allowExcluded.status, 0, '显式排除的禁用文件不得阻断本次暂存');
+    assert.equal(allowExcluded.stdout, '');
+
+    const blockIncluded = runHook(devinInput('git add .', excludeOnlyDir), { host: 'devin' });
+    assert.equal(blockIncluded.status, 2, '未排除时禁用文件仍必须阻断');
+    assert.equal(JSON.parse(blockIncluded.stdout).decision, 'block');
   } finally {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }

@@ -236,6 +236,10 @@ function isPathspecSelector(file) {
   return file.startsWith(':') || /[*?[]/.test(file)
 }
 
+function isExcludePathspec(file) {
+  return file.startsWith(':(exclude') || file.startsWith(':!') || file.startsWith(':^')
+}
+
 function scanWorkingTree(cwd, pathspecs) {
   const args = ['status', '--porcelain=v1', '-z', '--untracked-files=all']
   if (pathspecs.length) args.push('--', ...pathspecs)
@@ -296,9 +300,8 @@ readStdin(function (input) {
         const addDir = am[1] ? path.resolve(base, unquote(am[1])) : base
         const tokens = stripShellRedirections(tokenizeShellWords(am[2])).filter(Boolean)
         const pathspecs = []
-        const scanSpecs = new Set()
+        const hasExclusions = tokens.some(isExcludePathspec)
         let scanAll = false
-        let scanDot = false
         let endOfOptions = false
         for (const token of tokens) {
           if (!endOfOptions && token === '--') {
@@ -310,26 +313,13 @@ readStdin(function (input) {
             continue
           }
           pathspecs.push(token)
-          const normalized = slash(token).replace(/\/+$/, '')
-          if (normalized === '.') {
-            scanDot = true
-            continue
+          if (!hasExclusions && !isPathspecSelector(token)) {
+            const direct = checkPathspec(token, addDir)
+            if (direct) return block(direct.match.why, direct.file)
           }
-          if (isPathspecSelector(token)) {
-            scanSpecs.add(token)
-            continue
-          }
-          const direct = checkPathspec(token, addDir)
-          if (direct) return block(direct.match.why, direct.file)
-          try {
-            if (fs.statSync(path.resolve(canonicalDir(addDir), token)).isDirectory()) scanSpecs.add(token)
-          } catch (e) { /* 路径尚不存在或不是目录 */ }
         }
 
-        const scanned = []
-        if (scanAll) scanned.push(...scanWorkingTree(addDir, pathspecs))
-        if (scanDot) scanned.push(...scanWorkingTree(addDir, ['.']))
-        for (const spec of scanSpecs) scanned.push(...scanWorkingTree(addDir, [spec]))
+        const scanned = scanAll || pathspecs.length ? scanWorkingTree(addDir, pathspecs) : []
         const hit = checkRepoRelativeFiles([...new Set(scanned)], addDir)
         if (hit) return block(hit.match.why, hit.file)
       }
