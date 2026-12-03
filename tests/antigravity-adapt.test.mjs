@@ -225,6 +225,23 @@ test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单',
     const blockIncluded = runHook(devinInput('git add .', excludeOnlyDir), { host: 'devin' });
     assert.equal(blockIncluded.status, 2, '未排除时禁用文件仍必须阻断');
     assert.equal(JSON.parse(blockIncluded.stdout).decision, 'block');
+
+    const cleanupDir = makeRepo('ar-devin-cleanup-');
+    mkdirSync(path.join(cleanupDir, 'secrets'), { recursive: true });
+    writeFileSync(path.join(cleanupDir, 'secrets', 'notes.txt'), 'cleanup\n');
+    commitFiles(cleanupDir, ['secrets/notes.txt']);
+    rmSync(path.join(cleanupDir, 'secrets', 'notes.txt'));
+    const cleanupCwd = path.join(cleanupDir, 'secrets');
+    const allowCleanup = runHook(devinInput('git add .', cleanupCwd), { host: 'devin', cwd: cleanupCwd });
+    assert.equal(allowCleanup.status, 0, '目录名命中禁用词时删除清理仍必须放行');
+    assert.equal(allowCleanup.stdout, '');
+
+    const ignoredDir = makeRepo('ar-devin-ignored-');
+    writeFileSync(path.join(ignoredDir, '.gitignore'), '.env\n');
+    writeFileSync(path.join(ignoredDir, '.env'), 'TOKEN=x\n');
+    const blockForcedIgnored = runHook(devinInput('git add -f .env', ignoredDir), { host: 'devin' });
+    assert.equal(blockForcedIgnored.status, 2, 'force 暂存被忽略凭据文件仍必须阻断');
+    assert.equal(JSON.parse(blockForcedIgnored.stdout).decision, 'block');
   } finally {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }
@@ -250,12 +267,18 @@ test('sync.sh --antigravity 拒绝删除已存在的非软链插件目录', () =
 });
 
 test('Claude Code 协议兼容保持不变（阻断返回 exit 2 + decision:block），Devin 下跳过 antigravity hook', () => {
-  const claudeBlock = runHook(
-    { tool_name: 'Bash', tool_input: { command: 'git add .env' } },
-    { host: 'claude' },
-  );
-  assert.equal(claudeBlock.status, 2);
-  assert.equal(JSON.parse(claudeBlock.stdout).decision, 'block');
+  const claudeDir = initRepo('ar-claude-');
+  try {
+    writeFileSync(path.join(claudeDir, '.env'), 'TOKEN=x\n');
+    const claudeBlock = runHook(
+      { tool_name: 'Bash', tool_input: { command: 'git add .env' } },
+      { host: 'claude', cwd: claudeDir },
+    );
+    assert.equal(claudeBlock.status, 2);
+    assert.equal(JSON.parse(claudeBlock.stdout).decision, 'block');
+  } finally {
+    rmSync(claudeDir, { recursive: true, force: true });
+  }
 
   const devinSkip = runHook(
     { toolCall: { name: 'run_command', args: { CommandLine: 'git add .env' } } },

@@ -45,14 +45,6 @@ function repoRootFor(cwd) {
   }
 }
 
-function canonicalDir(dir) {
-  try {
-    return fs.realpathSync(dir)
-  } catch (e) {
-    return dir
-  }
-}
-
 function globToRegExp(glob) {
   const source = slash(glob).replace(/^\/+/, '')
   let out = ''
@@ -150,15 +142,6 @@ function checkRepoRelativeFiles(files, cwd) {
   return null
 }
 
-function checkPathspec(file, cwd) {
-  const root = repoRootFor(cwd)
-  const allowlist = allowlistFor(root)
-  const base = canonicalDir(cwd)
-  const relative = slash(path.relative(root, path.resolve(base, file)))
-  const match = forbiddenMatch(relative, allowlist)
-  return match ? { match, file: relative } : null
-}
-
 function tokenizeShellWords(input) {
   const tokens = []
   let text = ''
@@ -232,16 +215,9 @@ function stripShellRedirections(tokens) {
   return out
 }
 
-function isPathspecSelector(file) {
-  return file.startsWith(':') || /[*?[]/.test(file)
-}
-
-function isExcludePathspec(file) {
-  return file.startsWith(':(exclude') || file.startsWith(':!') || file.startsWith(':^')
-}
-
-function scanWorkingTree(cwd, pathspecs) {
+function scanWorkingTree(cwd, pathspecs, includeIgnored) {
   const args = ['status', '--porcelain=v1', '-z', '--untracked-files=all']
+  if (includeIgnored) args.push('--ignored=matching')
   if (pathspecs.length) args.push('--', ...pathspecs)
   return parseStatusZ(git(args, cwd))
 }
@@ -300,8 +276,8 @@ readStdin(function (input) {
         const addDir = am[1] ? path.resolve(base, unquote(am[1])) : base
         const tokens = stripShellRedirections(tokenizeShellWords(am[2])).filter(Boolean)
         const pathspecs = []
-        const hasExclusions = tokens.some(isExcludePathspec)
         let scanAll = false
+        let includeIgnored = false
         let endOfOptions = false
         for (const token of tokens) {
           if (!endOfOptions && token === '--') {
@@ -310,16 +286,13 @@ readStdin(function (input) {
           }
           if (!endOfOptions && token.startsWith('-')) {
             if (token === '--all' || (!token.startsWith('--') && token.includes('A'))) scanAll = true
+            if (token === '--force' || (!token.startsWith('--') && token.includes('f'))) includeIgnored = true
             continue
           }
           pathspecs.push(token)
-          if (!hasExclusions && !isPathspecSelector(token)) {
-            const direct = checkPathspec(token, addDir)
-            if (direct) return block(direct.match.why, direct.file)
-          }
         }
 
-        const scanned = scanAll || pathspecs.length ? scanWorkingTree(addDir, pathspecs) : []
+        const scanned = scanAll || pathspecs.length ? scanWorkingTree(addDir, pathspecs, includeIgnored) : []
         const hit = checkRepoRelativeFiles([...new Set(scanned)], addDir)
         if (hit) return block(hit.match.why, hit.file)
       }
