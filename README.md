@@ -35,7 +35,7 @@
 
 ### Antigravity
 
-原生插件清单位于 `.antigravity-plugin/plugin.json`，自动加载全部 `rules/*.md`（带 `trigger: always_on` frontmatter）与根目录 `hooks.json`（禁止入库提交门，拦截 `run_command` 里的 `git add` / `git commit`）。
+原生插件清单位于 `.antigravity-plugin/plugin.json`，自动加载全部 `rules/*.md`（带 `trigger: always_on` frontmatter）。根目录 `hooks.json` 保留给 Devin 使用（Devin 顶层事件数组 schema 与 Antigravity 命名组 schema 不兼容）；如需在 Antigravity 会话里启用禁止入库提交门，把 `adapters/antigravity/hooks.json` 合并进全局 `~/.gemini/config/hooks.json`（或项目 `.agents/hooks.json`）。
 
 ```bash
 agy plugin install https://github.com/wcpe/agent-rules
@@ -82,7 +82,7 @@ bash ~/agent-rules/sync.sh --codex
 
 ```
 ├── .antigravity-plugin/    # Antigravity 插件清单
-├── hooks.json              # Antigravity 提交门 hook（匹配 run_command）
+├── hooks.json              # Devin 提交门 hook（匹配 exec）
 ├── rules/                  # 规则真源（带 trigger: always_on frontmatter，四端共用）
 ├── sync.sh                 # 一键同步脚本（--claude / --codex / --antigravity / --all）
 └── adapters/               # 各端适配详细说明

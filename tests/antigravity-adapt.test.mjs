@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +18,31 @@ function runHook(input, { host = 'antigravity', cwd = repoRoot, env = {} } = {})
   });
 }
 
+function initRepo(prefix) {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+function commitFiles(dir, files) {
+  execFileSync('git', ['add', ...files], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-qm', 'test init'], {
+    cwd: dir,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'agent-rules-test',
+      GIT_AUTHOR_EMAIL: 'agent-rules-test@example.invalid',
+      GIT_COMMITTER_NAME: 'agent-rules-test',
+      GIT_COMMITTER_EMAIL: 'agent-rules-test@example.invalid',
+    },
+  });
+}
+
+function devinInput(command, cwd) {
+  return { tool_name: 'exec', tool_input: { command, cwd } };
+}
+
 test('Antigravity 插件清单符合 schema 且与其余三端版本一致', () => {
   const agy = readJson('.antigravity-plugin', 'plugin.json');
   assert.equal(agy.$schema, 'https://antigravity.google/schemas/v1/plugin.json');
@@ -27,10 +52,14 @@ test('Antigravity 插件清单符合 schema 且与其余三端版本一致', () 
   assert.equal(agy.version, readJson('.codex-plugin', 'plugin.json').version);
   assert.match(agy.author.url, /^https:\/\//);
 
-  const hooks = readJson('hooks.json');
-  assert.ok(hooks['agent-rules-forbidden-files']);
-  assert.equal(hooks['agent-rules-forbidden-files'].PreToolUse[0].matcher, 'run_command');
-  assert.match(hooks['agent-rules-forbidden-files'].PreToolUse[0].hooks[0].command, /--host antigravity/);
+  const devinHooks = readJson('hooks.json');
+  assert.equal(devinHooks.PreToolUse[0].matcher, '^exec$');
+  assert.match(devinHooks.PreToolUse[0].hooks[0].command, /--host devin/);
+
+  const antigravityHooks = readJson('adapters', 'antigravity', 'hooks.json');
+  assert.ok(antigravityHooks['agent-rules-forbidden-files']);
+  assert.equal(antigravityHooks['agent-rules-forbidden-files'].PreToolUse[0].matcher, 'run_command');
+  assert.match(antigravityHooks['agent-rules-forbidden-files'].PreToolUse[0].hooks[0].command, /--host antigravity/);
 });
 
 test('rules/ 下所有规则文件均带合法 YAML frontmatter 且单文件不超过 24KB', () => {
@@ -92,6 +121,112 @@ test('Antigravity PreToolUse 拦截禁止入库文件时返回 exit 0 + decision
     assert.deepEqual(JSON.parse(allowCommit.stdout), { decision: 'allow' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单', () => {
+  const dirs = [];
+  const makeRepo = (prefix) => {
+    const dir = initRepo(prefix);
+    dirs.push(dir);
+    return dir;
+  };
+
+  try {
+    const bulkDir = makeRepo('ar-devin-bulk-');
+    writeFileSync(path.join(bulkDir, 'PLAN.md'), '# plan\n');
+    for (const flag of ['-A', '--all']) {
+      const redirection = flag === '--all' ? ' 2>&1' : '';
+      const blocked = runHook(
+        devinInput(`git add ${flag}${redirection} && git commit -m "docs: x"`, bulkDir),
+        { host: 'devin' },
+      );
+      assert.equal(blocked.status, 2, `${flag} 批量暂存必须阻断未入库的 PLAN.md`);
+      assert.equal(JSON.parse(blocked.stdout).decision, 'block');
+      assert.match(JSON.parse(blocked.stdout).reason, /PLAN\.md/);
+    }
+
+    const cleanCommit = runHook(devinInput('git commit -m "docs: x"', bulkDir), { host: 'devin' });
+    assert.equal(cleanCommit.status, 0);
+    assert.equal(cleanCommit.stdout, '');
+
+    const deleteDir = makeRepo('ar-devin-delete-');
+    writeFileSync(path.join(deleteDir, 'PLAN.md'), '# plan\n');
+    commitFiles(deleteDir, ['PLAN.md']);
+    execFileSync('git', ['rm', '-q', 'PLAN.md'], { cwd: deleteDir, stdio: 'ignore' });
+    const allowDeletion = runHook(devinInput('git commit -m "chore: 移除误入库计划文档"', deleteDir), { host: 'devin' });
+    assert.equal(allowDeletion.status, 0, 'staged 删除 PLAN.md 的清理提交必须放行');
+    assert.equal(allowDeletion.stdout, '');
+
+    const assetDir = makeRepo('ar-devin-asset-');
+    mkdirSync(path.join(assetDir, 'assets'), { recursive: true });
+    mkdirSync(path.join(assetDir, 'evidence'), { recursive: true });
+    writeFileSync(path.join(assetDir, '.agent-rules-allowlist'), 'assets/logo.png\n');
+    writeFileSync(path.join(assetDir, 'assets', 'logo.png'), 'png\n');
+    writeFileSync(path.join(assetDir, 'evidence', 'logo.png'), 'png\n');
+
+    const allowLogo = runHook(devinInput('git add assets/logo.png', assetDir), { host: 'devin' });
+    assert.equal(allowLogo.status, 0, '白名单内的产品 logo 必须放行');
+    assert.equal(allowLogo.stdout, '');
+
+    const blockEvidence = runHook(devinInput('git add evidence/logo.png', assetDir), { host: 'devin' });
+    assert.equal(blockEvidence.status, 2, '同类型验收截图仍必须阻断');
+    assert.equal(JSON.parse(blockEvidence.stdout).decision, 'block');
+
+    const allowGlob = runHook(devinInput("git add 'assets/*.png'", assetDir), { host: 'devin' });
+    assert.equal(allowGlob.status, 0, '完全命中白名单资产的引用 glob 必须放行');
+    assert.equal(allowGlob.stdout, '');
+
+    writeFileSync(path.join(assetDir, 'assets', 'evidence.png'), 'png\n');
+    const blockMixedGlob = runHook(devinInput("git add 'assets/*.png'", assetDir), { host: 'devin' });
+    assert.equal(blockMixedGlob.status, 2, '混合选择中的未白名单图片必须阻断');
+    assert.match(JSON.parse(blockMixedGlob.stdout).reason, /assets\/evidence\.png/);
+
+    const symlinkTarget = makeRepo('ar-devin-symlink-target-');
+    mkdirSync(path.join(symlinkTarget, 'assets'), { recursive: true });
+    writeFileSync(path.join(symlinkTarget, '.agent-rules-allowlist'), 'assets/logo.png\n');
+    writeFileSync(path.join(symlinkTarget, 'assets', 'logo.png'), 'png\n');
+    const symlinkDir = path.join(tmpdir(), 'ar-devin-symlink-link');
+    rmSync(symlinkDir, { recursive: true, force: true });
+    symlinkSync(symlinkTarget, symlinkDir, 'dir');
+    dirs.push(symlinkDir);
+    const allowThroughSymlink = runHook(devinInput('git add assets/logo.png', symlinkDir), { host: 'devin', cwd: symlinkDir });
+    assert.equal(allowThroughSymlink.status, 0, '经软链工作树暂存精确白名单资产必须放行');
+    assert.equal(allowThroughSymlink.stdout, '');
+
+    const angleDir = makeRepo('ar-devin-angle-');
+    mkdirSync(path.join(angleDir, '<drafts>'), { recursive: true });
+    writeFileSync(path.join(angleDir, '<drafts>', 'PLAN.md'), '# plan\n');
+    const blockQuotedAngle = runHook(devinInput("git add -- '<drafts>/PLAN.md'", angleDir), { host: 'devin' });
+    assert.equal(blockQuotedAngle.status, 2, '引用包裹的尖括号路径不得被当作重定向丢弃');
+    assert.equal(JSON.parse(blockQuotedAngle.stdout).decision, 'block');
+
+
+    const excludeDir = makeRepo('ar-devin-exclude-');
+    mkdirSync(path.join(excludeDir, 'rules'), { recursive: true });
+    mkdirSync(path.join(excludeDir, 'notes'), { recursive: true });
+    writeFileSync(path.join(excludeDir, 'README.md'), '# ok\n');
+    writeFileSync(path.join(excludeDir, 'rules', 'PLAN.md'), '# excluded plan\n');
+    writeFileSync(path.join(excludeDir, 'notes', 'PLAN.md'), '# unrelated plan\n');
+
+    const allowUnrelated = runHook(devinInput("git add README.md ':(exclude)rules/'", excludeDir), { host: 'devin' });
+    assert.equal(allowUnrelated.status, 0, '组合排除选择不得扫描选择外的无关禁用文件');
+    assert.equal(allowUnrelated.stdout, '');
+
+    const excludeOnlyDir = makeRepo('ar-devin-exclude-only-');
+    mkdirSync(path.join(excludeOnlyDir, 'rules'), { recursive: true });
+    writeFileSync(path.join(excludeOnlyDir, 'README.md'), '# ok\n');
+    writeFileSync(path.join(excludeOnlyDir, 'rules', 'PLAN.md'), '# excluded plan\n');
+
+    const allowExcluded = runHook(devinInput("git add . ':(exclude)rules/'", excludeOnlyDir), { host: 'devin' });
+    assert.equal(allowExcluded.status, 0, '显式排除的禁用文件不得阻断本次暂存');
+    assert.equal(allowExcluded.stdout, '');
+
+    const blockIncluded = runHook(devinInput('git add .', excludeOnlyDir), { host: 'devin' });
+    assert.equal(blockIncluded.status, 2, '未排除时禁用文件仍必须阻断');
+    assert.equal(JSON.parse(blockIncluded.stdout).decision, 'block');
+  } finally {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }
 });
 
