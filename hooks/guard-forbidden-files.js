@@ -45,6 +45,14 @@ function repoRootFor(cwd) {
   }
 }
 
+function canonicalDir(dir) {
+  try {
+    return fs.realpathSync(dir)
+  } catch (e) {
+    return dir
+  }
+}
+
 function globToRegExp(glob) {
   const source = slash(glob).replace(/^\/+/, '')
   let out = ''
@@ -145,9 +153,63 @@ function checkRepoRelativeFiles(files, cwd) {
 function checkPathspec(file, cwd) {
   const root = repoRootFor(cwd)
   const allowlist = allowlistFor(root)
-  const relative = slash(path.relative(root, path.resolve(cwd, file)))
+  const base = canonicalDir(cwd)
+  const relative = slash(path.relative(root, path.resolve(base, file)))
   const match = forbiddenMatch(relative, allowlist)
   return match ? { match, file: relative } : null
+}
+
+function tokenizeShellWords(input) {
+  const tokens = []
+  let text = ''
+  let quoted = false
+  let started = false
+  const push = () => {
+    if (started) tokens.push({ text, quoted })
+    text = ''
+    quoted = false
+    started = false
+  }
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (/\s/.test(ch)) {
+      push()
+      continue
+    }
+    started = true
+    if (ch === "'") {
+      quoted = true
+      i++
+      while (i < input.length && input[i] !== "'") {
+        text += input[i]
+        i++
+      }
+      continue
+    }
+    if (ch === '"') {
+      quoted = true
+      i++
+      while (i < input.length && input[i] !== '"') {
+        if (input[i] === '\\' && i + 1 < input.length && /["\\$`]/.test(input[i + 1])) {
+          text += input[i + 1]
+          i += 2
+          continue
+        }
+        text += input[i]
+        i++
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < input.length) {
+      quoted = true
+      text += input[i + 1]
+      i++
+      continue
+    }
+    text += ch
+  }
+  push()
+  return tokens
 }
 
 function stripShellRedirections(tokens) {
@@ -160,14 +222,18 @@ function stripShellRedirections(tokens) {
       skipNext = false
       continue
     }
-    if (exact.test(token)) {
+    if (!token.quoted && exact.test(token.text)) {
       skipNext = true
       continue
     }
-    if (attached.test(token)) continue
-    out.push(token)
+    if (!token.quoted && attached.test(token.text)) continue
+    out.push(token.text)
   }
   return out
+}
+
+function isPathspecSelector(file) {
+  return file.startsWith(':') || /[*?[]/.test(file)
 }
 
 function scanWorkingTree(cwd, pathspecs) {
@@ -228,7 +294,7 @@ readStdin(function (input) {
       const am = trimmed.match(addRe)
       if (am) {
         const addDir = am[1] ? path.resolve(base, unquote(am[1])) : base
-        const tokens = stripShellRedirections((am[2].match(/"[^"]+"|'[^']+'|\S+/g) || []).map(unquote).filter(Boolean))
+        const tokens = stripShellRedirections(tokenizeShellWords(am[2])).filter(Boolean)
         const pathspecs = []
         const scanSpecs = new Set()
         let scanAll = false
@@ -249,10 +315,14 @@ readStdin(function (input) {
             scanDot = true
             continue
           }
+          if (isPathspecSelector(token)) {
+            scanSpecs.add(token)
+            continue
+          }
           const direct = checkPathspec(token, addDir)
           if (direct) return block(direct.match.why, direct.file)
           try {
-            if (fs.statSync(path.resolve(addDir, token)).isDirectory()) scanSpecs.add(token)
+            if (fs.statSync(path.resolve(canonicalDir(addDir), token)).isDirectory()) scanSpecs.add(token)
           } catch (e) { /* 路径尚不存在或不是目录 */ }
         }
 

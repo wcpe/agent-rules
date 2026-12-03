@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -172,6 +172,34 @@ test('Devin 提交门覆盖批量暂存、删除清理与产品资产白名单',
     const blockEvidence = runHook(devinInput('git add evidence/logo.png', assetDir), { host: 'devin' });
     assert.equal(blockEvidence.status, 2, '同类型验收截图仍必须阻断');
     assert.equal(JSON.parse(blockEvidence.stdout).decision, 'block');
+
+    const allowGlob = runHook(devinInput("git add 'assets/*.png'", assetDir), { host: 'devin' });
+    assert.equal(allowGlob.status, 0, '完全命中白名单资产的引用 glob 必须放行');
+    assert.equal(allowGlob.stdout, '');
+
+    writeFileSync(path.join(assetDir, 'assets', 'evidence.png'), 'png\n');
+    const blockMixedGlob = runHook(devinInput("git add 'assets/*.png'", assetDir), { host: 'devin' });
+    assert.equal(blockMixedGlob.status, 2, '混合选择中的未白名单图片必须阻断');
+    assert.match(JSON.parse(blockMixedGlob.stdout).reason, /assets\/evidence\.png/);
+
+    const symlinkTarget = makeRepo('ar-devin-symlink-target-');
+    mkdirSync(path.join(symlinkTarget, 'assets'), { recursive: true });
+    writeFileSync(path.join(symlinkTarget, '.agent-rules-allowlist'), 'assets/logo.png\n');
+    writeFileSync(path.join(symlinkTarget, 'assets', 'logo.png'), 'png\n');
+    const symlinkDir = path.join(tmpdir(), 'ar-devin-symlink-link');
+    rmSync(symlinkDir, { recursive: true, force: true });
+    symlinkSync(symlinkTarget, symlinkDir, 'dir');
+    dirs.push(symlinkDir);
+    const allowThroughSymlink = runHook(devinInput('git add assets/logo.png', symlinkDir), { host: 'devin', cwd: symlinkDir });
+    assert.equal(allowThroughSymlink.status, 0, '经软链工作树暂存精确白名单资产必须放行');
+    assert.equal(allowThroughSymlink.stdout, '');
+
+    const angleDir = makeRepo('ar-devin-angle-');
+    mkdirSync(path.join(angleDir, '<drafts>'), { recursive: true });
+    writeFileSync(path.join(angleDir, '<drafts>', 'PLAN.md'), '# plan\n');
+    const blockQuotedAngle = runHook(devinInput("git add -- '<drafts>/PLAN.md'", angleDir), { host: 'devin' });
+    assert.equal(blockQuotedAngle.status, 2, '引用包裹的尖括号路径不得被当作重定向丢弃');
+    assert.equal(JSON.parse(blockQuotedAngle.stdout).decision, 'block');
   } finally {
     for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   }
